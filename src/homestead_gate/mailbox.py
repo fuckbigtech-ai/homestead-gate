@@ -44,6 +44,7 @@ from . import credstore
 STATE_FILE = "imap_state.json"
 BODY_MAX = 8000                  # characters of text kept per message
 FETCH_BYTES = 512 * 1024         # at most this much of each message is downloaded (BODY.PEEK[]<0.N>)
+FETCH_BATCH = 25                 # messages asked for per UID FETCH: at most 25 x FETCH_BYTES held at once
 TIMEOUT_S = 30
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _READ_ONLY_UID = ("SEARCH", "FETCH")
@@ -343,6 +344,61 @@ def _fetch(conn, uid: int) -> bytes | None:
     return None              # gone since the search
 
 
+_NESTED = re.compile(rb"\([^()]*\)")
+_UID_ITEM = re.compile(rb"(?:^|[\s(])UID (\d+)(?=[\s)]|$)", re.IGNORECASE)
+
+
+def _response_uid(text) -> int | None:
+    """The UID data item of one FETCH response fragment; None unless there is exactly one. Nested lists
+    (FLAGS (...)) are cut out first, so nothing inside them can pass for it."""
+    if not isinstance(text, bytes):
+        return None
+    while True:
+        cut = _NESTED.sub(b" ", text)
+        if cut == text:
+            break
+        text = cut
+    found = _UID_ITEM.findall(text)
+    return int(found[0]) if len(found) == 1 else None
+
+
+def _fetch_set(conn, uids: list[int]) -> dict[int, bytes] | None:
+    """Several messages in one round trip (RFC 3501 UID FETCH with a sequence set). None when the server
+    refuses the set, or when any part of its answer cannot be tied to exactly one of the UIDs asked for;
+    the caller then asks for each message on its own, as before. A dropped connection is not caught."""
+    try:
+        data = _uid(conn, "FETCH", ",".join(map(str, uids)), f"(BODY.PEEK[]<0.{FETCH_BYTES}> UID)")
+    except imaplib.IMAP4.abort:
+        raise
+    except (MailboxError, imaplib.IMAP4.error):
+        return None
+    data, asked, got = list(data or []), set(uids), {}
+    for i, item in enumerate(data):
+        if not (isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)):
+            continue
+        uid = _response_uid(item[0])                 # `n (UID 7 BODY[]<0> {size}` + the literal
+        if uid is None and i + 1 < len(data):        # or the UID follows the literal: ` UID 7)`
+            uid = _response_uid(data[i + 1])
+        if uid is None or uid not in asked or uid in got:
+            return None
+        got[uid] = item[1]
+    return got
+
+
+def _fetch_all(conn, uids: list[int]):
+    """(uid, raw or None) for every uid, in order. Batches of FETCH_BATCH; a message missing from a
+    batch's answer is asked for on its own, and after one unusable answer the rest go one at a time."""
+    batching = True
+    for at in range(0, len(uids), max(1, FETCH_BATCH)):
+        chunk = uids[at:at + max(1, FETCH_BATCH)]
+        got = _fetch_set(conn, chunk) if batching and len(chunk) > 1 else {}
+        if got is None:
+            batching, got = False, {}
+        for uid in chunk:
+            raw = got.pop(uid, None)
+            yield uid, (raw if raw is not None else _fetch(conn, uid))
+
+
 def _uidvalidity(conn) -> int:
     try:
         _, data = conn.response("UIDVALIDITY")
@@ -456,12 +512,10 @@ def _sync(conn, data: Path, cfg: ImapConfig, now: datetime) -> SyncResult:
         inbox = []
     ids = {m.get("id") for m in inbox if isinstance(m, dict)}
     mids = {_dedupe_key(m) for m in inbox if isinstance(m, dict)}
-    for uid in take:
+    want = [uid for uid in take if f"imap-{uidvalidity}-{uid}" not in ids]
+    out.duplicates += len(take) - len(want)
+    for uid, raw in _fetch_all(conn, want):
         mid = f"imap-{uidvalidity}-{uid}"
-        if mid in ids:
-            out.duplicates += 1
-            continue
-        raw = _fetch(conn, uid)
         if raw is None:
             continue
         try:

@@ -400,7 +400,14 @@ per-action seal, of which about 125 ms holds the ledger lock (one read and chain
 checks and signing run after it). It grows linearly with the ledger. Not included: the macOS `security`
 call that stores the head (a subprocess per seal; tests use a fake store). Other writers wait for the lock
 up to 10 seconds and then fail closed, so a ledger of several hundred thousand records would need an
-incremental check before per-action sealing is safe; **not implemented**. A full seal of a head that only an `executed`
+incremental check before per-action sealing is safe; **not implemented**. That figure does not count the
+earlier checkpoints: a seal also checks the signatures of every earlier checkpoint it can see, and a session
+writes one per executed action. Since 2026-12-24 a process remembers the SHA-256 of each whole checkpoint whose
+signatures it has verified and skips the signature check for byte-for-byte the same content; the files are still
+read, and the chain, the MACs and "extends every earlier checkpoint" are still checked in full, on every seal.
+Measured on an Apple M-series laptop, 300 executed actions (1,200 records, 300 anchors): 174 ms per seal
+before, 33 ms after; a new process pays the full check once. The audit checks behind `watch` (`verify_anchors`) do not use the
+memo. A full seal of a head that only an `executed`
 checkpoint (or the stored head) has named writes a new checkpoint, so `anchor_command` still receives it.
 
 ### 7.3 Seal refuses to launder a rebuild

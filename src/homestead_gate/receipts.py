@@ -309,6 +309,38 @@ def check_signatures(cp: dict) -> str | None:
     return None
 
 
+# seal() checks every earlier checkpoint it can see, on every call, and a session writes one checkpoint
+# per executed action (twice: checkpoints.jsonl and anchor_dir). Each check costs two Ed25519
+# verifications and a JCS pass, so the 150th action re-did about 300 checks whose answer was already
+# known. The memo below remembers, for this process only, the SHA-256 of checkpoints whose signatures
+# verified. Nothing read from disk is trusted: every file is still read and parsed on every seal, the
+# digest covers the WHOLE parsed checkpoint (json.dumps with sort_keys is one-to-one on what json.loads
+# returns), and check_signatures is a pure function of that content. A checkpoint changed by even one
+# character has a different digest and is verified in full. Only passes are remembered, never failures.
+# Only seal() uses it; verify_anchors (the audit behind `watch`) checks every signature every time.
+_SIG_OK_MAX = 20_000                         # digests kept (32 bytes each); past it the memo starts over
+_sig_ok: set[bytes] = set()
+_sig_ok_lock = threading.Lock()
+
+
+def _check_signatures_memo(cp: dict) -> str | None:
+    """check_signatures(cp), skipping the cryptography for content that already verified in this process."""
+    try:
+        digest = hashlib.sha256(json.dumps(cp, sort_keys=True, allow_nan=False).encode("utf-8")).digest()
+    except (TypeError, ValueError, RecursionError):
+        return check_signatures(cp)          # not plain JSON: no memo, the full check decides
+    with _sig_ok_lock:
+        if digest in _sig_ok:
+            return None
+    why = check_signatures(cp)
+    if why is None:
+        with _sig_ok_lock:
+            if len(_sig_ok) >= _SIG_OK_MAX:
+                _sig_ok.clear()
+            _sig_ok.add(digest)
+    return why
+
+
 def _extends(recs: list[dict], cp: dict) -> str | None:
     """None if the local chain still contains the checkpointed head at the checkpointed length."""
     try:
@@ -404,8 +436,10 @@ def load_anchors(anchor_dir: Path) -> list[tuple[Path, dict]]:
 def _for_this_ledger(root: Path, recs: list[dict], anchors: list[tuple[Path, dict]]):
     here = str(root.resolve())
     gid = recs[0].get("hash") if recs else None
-    mine = [(p, c) for p, c in anchors if c.get("ledger") == here or (gid and c.get("ledger_id") == gid)]
-    return mine, [(p, c) for p, c in anchors if (p, c) not in mine]
+    mine, other = [], []                     # one pass: `x not in mine` per anchor was quadratic
+    for p, c in anchors:
+        (mine if c.get("ledger") == here or (gid and c.get("ledger_id") == gid) else other).append((p, c))
+    return mine, other
 
 
 @dataclass
@@ -444,7 +478,7 @@ def seal(ledger_dir: Path, *, policy=None, reviewer_model: str | None = None, re
     if anchor_dir is not None:
         earlier += [(str(p), c) for p, c in _for_this_ledger(root, recs, load_anchors(anchor_dir))[0]]
     for where, cp in earlier:
-        why = _extends(recs, cp) or (check_signatures(cp) if cp.get("signature") else None)
+        why = _extends(recs, cp) or (_check_signatures_memo(cp) if cp.get("signature") else None)
         if why:
             res.problems.append(f"does not match an earlier checkpoint ({where}): {why}")
     if res.problems:

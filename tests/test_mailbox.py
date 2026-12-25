@@ -87,7 +87,7 @@ class FakeIMAP:
         self.messages = dict(messages or {})          # uid -> raw bytes
         self.uidvalidity, self.password = uidvalidity, password
         self.selected = self.searches = None
-        self.searches, self.fetches, self.log = [], [], []
+        self.searches, self.fetches, self.fetch_sets, self.log = [], [], [], []
 
     def __call__(self, host, port):                  # the connect factory
         self.log.append(("connect", host, port))
@@ -120,14 +120,21 @@ class FakeIMAP:
                 uids = sorted({u for u in uids if u >= lo} | ({max(uids)} if uids else set()))
             return "OK", [" ".join(map(str, uids)).encode()]
         if command == "FETCH":
-            uid, spec = int(args[0]), args[1]
+            spec = args[1]                              # args[0]: one UID, or a set "3,4,5" (RFC 3501)
             self.fetches.append(spec)
+            self.fetch_sets.append(args[0])
             assert "BODY.PEEK[" in spec, "fetch must not set \\Seen"
-            raw = self.messages.get(uid)
-            if raw is None:
-                return "OK", [None]
-            return "OK", [(f"1 (UID {uid} BODY[]<0> {{{len(raw)}}}".encode(), raw), b")"]
+            return "OK", self.answer([int(u) for u in args[0].split(",")]) or [None]
         raise AssertionError(f"UID {command} is not a read")
+
+    def answer(self, uids):
+        """What imaplib hands back for a FETCH: per message a (header, literal) pair, then the line's end."""
+        out = []
+        for n, uid in enumerate(uids, 1):
+            raw = self.messages.get(uid)
+            if raw is not None:
+                out += [(f"{n} (UID {uid} BODY[]<0> {{{len(raw)}}}".encode(), raw), b")"]
+        return out
 
     def logout(self):
         self.log.append(("logout",))
